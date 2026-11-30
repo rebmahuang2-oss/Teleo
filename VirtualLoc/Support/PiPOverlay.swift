@@ -385,7 +385,22 @@ final class PiPOverlay: NSObject, ObservableObject, AVPictureInPictureController
         context.clear(CGRect(x: 0, y: 0, width: width, height: height))
         // 翻轉成「左上角原點、y 往下」的 UIKit 座標系，同時套用螢幕倍率，
         // 畫的時候才能直接用 renderSize 這種「點」為單位的座標，不用自己換算。
-        context.translateBy(x: 0, y: renderSize.height)
+        //
+        // 這裡原本寫 `renderSize.height`（「點」為單位，例如 84），但這個
+        // CGContext 本身是用「像素」為單位建出來的（width/height 來自
+        // CVPixelBufferGetWidth/Height，在 3x 螢幕上是 84*3=252 像素，不是 84）。
+        // `translateBy` 的平移量要跟 context 當下的座標單位一致——也就是要用
+        // 「像素高度」而不是「點高度」。用錯成點高度，相當於只把原點往上移了
+        // 1/3 該移的距離，後面再乘上 `scaleBy(y: -scale)` 放大 3 倍，結果就是
+        // 幾乎所有畫面內容（圖示、文字、進度條）算出來的 y 座標都落在整個
+        // pixel buffer 的範圍之外，被 Core Graphics 直接裁掉、完全沒有畫出來；
+        // 只有最上緣那條細線剛好卡在邊界附近才看得到一點點。這才是浮動視窗
+        // 「整塊黑、只剩系統自己畫的暫停鍵、什麼文字圖示都看不到」真正的原因——
+        // 前面幾輪修的 timebase／isReadyForMoreMediaData／UIViewRepresentable
+        // 架構都是真的需要修的問題，但這一行的單位換算錯誤才是「畫面內容」
+        // 本身完全消失的根本原因。改成用這個 context 實際的像素高度
+        // （`CGFloat(height)`）才對。
+        context.translateBy(x: 0, y: CGFloat(height))
         context.scaleBy(x: scale, y: -scale)
         UIGraphicsPushContext(context)
         PiPFrameStyle.draw(overlay: self, in: CGRect(origin: .zero, size: renderSize))
