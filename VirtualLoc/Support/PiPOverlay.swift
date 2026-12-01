@@ -141,6 +141,27 @@ final class PiPOverlay: NSObject, ObservableObject, AVPictureInPictureController
     /// 宣告的時間範圍是同一套座標。
     private var controlTimebase: CMTimebase?
 
+    /// 診斷用：同一種事件只記錄一次，避免 `renderFrame()` 這種每秒跑好幾次的
+    /// 函式把錯誤日誌洗版，但又能讓使用者把「設定 → 錯誤日誌」複製給我們時，
+    /// 看得出到底是哪一個 guard 擋住了、卡在哪個環節，而不用再靠反組譯用猜的。
+    private var loggedEvents: Set<String> = []
+    private func logOnce(_ key: String, _ message: String) {
+        guard !loggedEvents.contains(key) else { return }
+        loggedEvents.insert(key)
+        AppLog.shared.add("浮動視窗除錯：\(message)")
+    }
+    /// 連續失敗的次數也記一下，跟 logOnce 搭配：第一次失敗會記，之後每失敗
+    /// 滿 300 次（背景 1/60 秒一次大約是 5 秒、前景 0.25 秒一次大約是 75 秒）
+    /// 再追加記一次，確認「是真的一直失敗」還是「只有一開始失敗一下就好了」。
+    private var renderFailCounts: [String: Int] = [:]
+    private func logRepeating(_ key: String, _ message: String) {
+        let n = (renderFailCounts[key] ?? 0) + 1
+        renderFailCounts[key] = n
+        if n == 1 || n % 300 == 0 {
+            AppLog.shared.add("浮動視窗除錯：\(message)（累計第 \(n) 次）")
+        }
+    }
+
     private let renderSize = CGSize(width: 340, height: 84)
     /// 反組譯 FreeWay 的 `refreshTimer()` 發現送幀頻率不是固定的，是看 App
     /// 在不在背景動態切換：**切到背景時（也就是浮動視窗真的浮在別的 App 上
@@ -171,7 +192,11 @@ final class PiPOverlay: NSObject, ObservableObject, AVPictureInPictureController
     /// 本身，不是另外塞進去的 sublayer）接起來。在這之前 `displayLayer` 是
     /// nil，`prepare()` 會先等著、什麼都不做。
     func attach(_ layer: AVSampleBufferDisplayLayer) {
-        guard displayLayer == nil else { return }
+        guard displayLayer == nil else {
+            logOnce("attach.alreadyAttached", "attach() 被呼叫了不只一次，第二次(含)之後都被 guard 擋掉（這本身是正常的，只是記一下）")
+            return
+        }
+        logOnce("attach.ok", "attach() 成功接上 displayLayer")
         layer.videoGravity = .resizeAspect
         // 跟反組譯 FreeWay 看到的一樣：layer 本身設成透明、不透明度 false，
         // 這樣這顆幾乎看不見的 host view 才不會在正常畫面上露出任何痕跡。
@@ -185,11 +210,20 @@ final class PiPOverlay: NSObject, ObservableObject, AVPictureInPictureController
 
     /// 在 App 啟動時呼叫一次，準備好（但不會立刻顯示）子母畫面。
     func prepare() {
-        guard enabled, pip == nil else { return }
+        guard enabled, pip == nil else {
+            if pip != nil { logOnce("prepare.alreadyPrepared", "prepare() 被重複呼叫，pip controller 已經存在了") }
+            return
+        }
         // `PiPSurfaceHost` 還沒在 SwiftUI 階層裡真的建立出 view、呼叫
         // `attach(_:)` 之前，這裡先放棄，下次 `start()` 會再試一次。
-        guard let displayLayer else { return }
-        guard AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        guard let displayLayer else {
+            logOnce("prepare.noDisplayLayer", "prepare() 失敗：displayLayer 還是 nil，PiPSurfaceHost 這顆 view 可能還沒被 SwiftUI 真的建立出來、或 attach() 根本沒被呼叫到")
+            return
+        }
+        guard AVPictureInPictureController.isPictureInPictureSupported() else {
+            logOnce("prepare.notSupported", "prepare() 失敗：這支裝置／這個情境回報 isPictureInPictureSupported() 是 false")
+            return
+        }
 
         let source = AVPictureInPictureController.ContentSource(
             sampleBufferDisplayLayer: displayLayer, playbackDelegate: playbackDelegate)
@@ -198,6 +232,7 @@ final class PiPOverlay: NSObject, ObservableObject, AVPictureInPictureController
         controller.canStartPictureInPictureAutomaticallyFromInline = true
         controller.requiresLinearPlayback = !showStepControls
         self.pip = controller
+        logOnce("prepare.ok", "prepare() 成功建立 AVPictureInPictureController")
 
         renderFrame()
     }
@@ -206,7 +241,13 @@ final class PiPOverlay: NSObject, ObservableObject, AVPictureInPictureController
     func start() {
         guard enabled else { return }
         prepare()
-        guard let pip, !pip.isPictureInPictureActive else { return }
+        guard let pip else {
+            logOnce("start.noPip", "start() 失敗：prepare() 之後 pip controller 還是 nil（通常代表上面 prepare.noDisplayLayer 或 prepare.notSupported 其中一個發生了）")
+            return
+        }
+        guard !pip.isPictureInPictureActive else { return }
+        logOnce("start.possible", "start() 當下 pip.isPictureInPicturePossible = \(pip.isPictureInPicturePossible)")
+        logOnce("start.ok", "start() 呼叫了 pip.startPictureInPicture()")
         startSilentAudio()
         pip.startPictureInPicture()
         startRefreshTimer()
@@ -279,18 +320,34 @@ final class PiPOverlay: NSObject, ObservableObject, AVPictureInPictureController
     /// 靜態快取起來（見 `PiPFrameStyle`），不是每一幀都重新跑一次 SwiftUI 的
     /// 版面計算，這樣持續每秒畫一次才不容易卡頓、比較省電。
     private func renderFrame() {
-        guard let displayLayer else { return }
+        guard let displayLayer else {
+            logOnce("render.noDisplayLayer", "renderFrame() 被呼叫，但 displayLayer 是 nil（還沒 attach）")
+            return
+        }
         rebaseControlTimebaseIfNeeded()
         // 反組譯 FreeWay 的 render() 發現：他們送每一幀之前，一定先做這兩個檢查，
         // 跟我們原本「每秒硬塞一幀，完全不管 displayLayer 準備好了沒」完全不一樣。
         // `AVSampleBufferDisplayLayer` 在它還沒準備好收下一筆資料時被硬塞，很容易
         // 整個卡住、永遠顯示不出任何畫面（只剩一片黑）——這才是浮動視窗從頭到尾
         // 都「整塊黑、連背景色都沒有」的真正原因，不只是座標翻轉的問題。
-        if displayLayer.status == .failed { displayLayer.flush() }
-        guard displayLayer.isReadyForMoreMediaData else { return }
-        guard let pixelBuffer = acquirePixelBuffer() else { return }
+        if displayLayer.status == .failed {
+            logRepeating("render.statusFailed", "displayLayer.status 是 .failed，已呼叫 flush()")
+            displayLayer.flush()
+        }
+        guard displayLayer.isReadyForMoreMediaData else {
+            logRepeating("render.notReady", "displayLayer.isReadyForMoreMediaData 是 false，這一幀被跳過沒有送出")
+            return
+        }
+        guard let pixelBuffer = acquirePixelBuffer() else {
+            logRepeating("render.noPixelBuffer", "acquirePixelBuffer() 失敗，拿不到 pixel buffer")
+            return
+        }
         draw(into: pixelBuffer)
-        guard let sampleBuffer = makeSampleBuffer(from: pixelBuffer, duration: currentRefreshInterval) else { return }
+        guard let sampleBuffer = makeSampleBuffer(from: pixelBuffer, duration: currentRefreshInterval) else {
+            logRepeating("render.noSampleBuffer", "makeSampleBuffer() 失敗，CMSampleBufferCreateForImageBuffer 沒有成功")
+            return
+        }
+        logOnce("render.enqueuedOnce", "成功 enqueue 第一幀畫面到 displayLayer")
         displayLayer.enqueue(sampleBuffer)
     }
 
@@ -492,6 +549,7 @@ final class PiPOverlay: NSObject, ObservableObject, AVPictureInPictureController
 
     func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
         isActive = true
+        AppLog.shared.add("浮動視窗除錯：pictureInPictureControllerDidStartPictureInPicture 被呼叫，子母畫面真的開始了")
     }
 
     func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
