@@ -20,6 +20,7 @@ targets:
           - location
           - audio
         NSLocationWhenInUseUsageDescription: 用於取得你的原始位置，並在背景維持 App 運作
+        NSLocationAlwaysAndWhenInUseUsageDescription: 需要「永遠允許」定位權限，才能在切到背景（例如種花時切到其他 App）超過幾分鐘後，App 仍不被系統關閉、持續維持定位模擬連線。只選「使用期間」的話，系統大約十分鐘左右就會把 App 整個關掉重開。
         NSLocalNetworkUsageDescription: 用於透過本機 VPN 連線到這支手機的開發者服務，以及尋找無線配對服務
         NSBonjourServices:
           - _remotepairing._tcp.
