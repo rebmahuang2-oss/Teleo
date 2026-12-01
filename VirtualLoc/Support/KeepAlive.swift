@@ -42,12 +42,30 @@ final class KeepAlive: NSObject, ObservableObject, CLLocationManagerDelegate {
 
     func start() {
         guard enabled else { return }
-        if manager.authorizationStatus == .notDetermined {
-            manager.requestWhenInUseAuthorization()
+        // 這裡原本只問「使用期間」（requestWhenInUseAuthorization），這是切到背景
+        // 大約十分鐘後 App 就會被系統整個關掉、重開的真正原因：
+        // `allowsBackgroundLocationUpdates` 要真的在背景長時間持續運作，權限必須是
+        // 「永遠允許」（authorizedAlways），不能只有「使用期間」——「使用期間」在
+        // 背景只有系統給的一小段緩衝時間（實測大約幾分鐘），時間到了定位更新就會
+        // 停止，App 接著被系統判定沒有在做事、整個暫停甚至直接被清出記憶體；下次
+        // 點開 Teleo 就會是冷啟動，之前的路線/連線狀態全部消失，感覺就像「重開了」。
+        // 改成直接要求「永遠允許」才能真正解決。
+        switch manager.authorizationStatus {
+        case .notDetermined:
+            manager.requestAlwaysAuthorization()
+            return
+        case .authorizedWhenInUse:
+            // 使用者之前可能只答應過「使用期間」。再問一次「永遠允許」：第一次问
+            // 通常會讓使用者直接選，之後系統也可能在背景用過幾次定位後自動再問一次；
+            // 不管哪種情況，這裡先用目前的「使用期間」權限照樣啟動，不要整個卡住
+            // 什麼都不做——至少前景跟系統給的短暫背景緩衝期間還能正常運作，使用者
+            // 升級到「永遠允許」後，下次 start() 會偵測到 authorizedAlways。
+            manager.requestAlwaysAuthorization()
+        case .authorizedAlways:
+            break
+        default:
             return
         }
-        guard manager.authorizationStatus == .authorizedWhenInUse
-                || manager.authorizationStatus == .authorizedAlways else { return }
         manager.allowsBackgroundLocationUpdates = true
         manager.showsBackgroundLocationIndicator = true
         manager.startUpdatingLocation()
