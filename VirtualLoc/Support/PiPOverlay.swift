@@ -546,22 +546,38 @@ final class PiPOverlay: NSObject, ObservableObject, AVPictureInPictureController
     }
 
     // MARK: AVPictureInPictureControllerDelegate
+    //
+    // 這幾個方法原本沒加 `nonisolated`：`PiPOverlay` 整個類別標了 `@MainActor`，
+    // 裡面的方法預設都是「main actor-isolated」，但 `AVPictureInPictureControllerDelegate`
+    // 這個協定本身的方法簽名是 `nonisolated`（系統可能從任意執行緒呼叫）。在新一點的
+    // Xcode / Swift 工具鏈（這次 GitHub Actions 用的跑機顯然比先前 Codemagic 編譯時
+    // 用的新）下，這個不一致從「警告」變成直接編譯失敗的 error（`error: main actor-isolated
+    // instance method ... cannot be used to satisfy nonisolated requirement from protocol`）。
+    // 這跟浮動視窗全黑那個問題完全無關，純粹是這次编译器版本更嚴格了才冒出來的。
+    // 修法：方法本身標成 `nonisolated`，裡面要碰 `@MainActor` 的屬性/方法時用
+    // `Task { @MainActor in ... }` 包起來，跳回主執行緒做。
 
-    func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
-        isActive = true
-        AppLog.shared.add("浮動視窗除錯：pictureInPictureControllerDidStartPictureInPicture 被呼叫，子母畫面真的開始了")
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.isActive = true
+            AppLog.shared.add("浮動視窗除錯：pictureInPictureControllerDidStartPictureInPicture 被呼叫，子母畫面真的開始了")
+        }
     }
 
-    func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
-        isActive = false
-        stopRefreshTimer()
+    nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+        Task { @MainActor in
+            self.isActive = false
+            self.stopRefreshTimer()
+        }
     }
 
-    func pictureInPictureController(_ controller: AVPictureInPictureController,
-                                     failedToStartPictureInPictureWithError error: Error) {
-        isActive = false
-        stopRefreshTimer()
-        AppLog.shared.add("浮動視窗開啟失敗：\(error.localizedDescription)")
+    nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                                 failedToStartPictureInPictureWithError error: Error) {
+        Task { @MainActor in
+            self.isActive = false
+            self.stopRefreshTimer()
+            AppLog.shared.add("浮動視窗開啟失敗：\(error.localizedDescription)")
+        }
     }
 
     /// 反組譯比對真實 App 後補上的方法，之前完全漏掉了。使用者點一下子母畫面
@@ -571,14 +587,14 @@ final class PiPOverlay: NSObject, ObservableObject, AVPictureInPictureController
     /// 浮動視窗「整個癱瘓」的真正原因，不是上一版猜的「太久沒送新畫面」而已
     /// （那個也該修，但這個才是關鍵）。我們沒有自訂的「恢復畫面」轉場動畫，
     /// 直接回報完成就好。
-    func pictureInPictureController(_ controller: AVPictureInPictureController,
-                                     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
+    nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController,
+                                                 restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void) {
         completionHandler(true)
     }
 
-    func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {}
+    nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {}
 
-    func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {}
+    nonisolated func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {}
 }
 
 /// 系統「播放樣式」子母畫面的控制代理：暫停/繼續、快轉、倒轉這幾顆按鈕
