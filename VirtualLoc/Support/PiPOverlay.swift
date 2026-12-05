@@ -462,6 +462,68 @@ final class PiPOverlay: NSObject, ObservableObject, AVPictureInPictureController
         UIGraphicsPushContext(context)
         PiPFrameStyle.draw(overlay: self, in: CGRect(origin: .zero, size: renderSize))
         UIGraphicsPopContext()
+
+        // 除錯用：前面的 log 只能證明「enqueue 沒有報錯」，沒辦法證明「buffer
+        // 裡面真的畫了東西」。這裡直接讀回剛剛畫好的像素，算一下平均亮度跟
+        // 「有沒有不透明(alpha>0)的像素」，藉此分辨到底是：
+        //   (a) buffer 裡本來就是空的/全黑/全透明 → bug 還是在我們的畫圖這邊
+        //   (b) buffer 裡其實有正常內容（有亮度、有不透明像素）→ 代表我們這邊
+        //       畫對了，問題出在更下游、AVKit 怎麼把這個 layer 顯示到浮動
+        //       視窗上，不是這份檔案能解的問題了
+        // 最多記 10 次（第一幀 + 之後每 900 幀一次），抓到足夠的樣本就好，
+        // 不要讓背景 1/60 秒一幀的頻率把日誌洗爆。
+        drawDebugFrameCount += 1
+        if drawDebugSampleLogCount < 10, drawDebugFrameCount == 1 || drawDebugFrameCount % 900 == 0 {
+            drawDebugSampleLogCount += 1
+            sampleFrameContent(data: CVPixelBufferGetBaseAddress(pixelBuffer),
+                                bytesPerRow: CVPixelBufferGetBytesPerRow(pixelBuffer),
+                                width: width, height: height,
+                                frameNumber: drawDebugFrameCount)
+        }
+    }
+
+    private var drawDebugFrameCount = 0
+    private var drawDebugSampleLogCount = 0
+    /// BGRA、premultipliedFirst 的記憶體排列是 [B,G,R,A, B,G,R,A, ...]，
+    /// 每隔一段距離抽樣一些像素，算平均亮度（B+G+R 平均）跟平均 alpha，
+    /// 不用整張掃描，避免背景每秒 60 次把 CPU 吃光。
+    private func sampleFrameContent(data: UnsafeMutableRawPointer?, bytesPerRow: Int, width: Int, height: Int, frameNumber: Int) {
+        guard let data else {
+            logOnce("draw.sample.nilData", "第 \(frameNumber) 幀：base address 是 nil，完全讀不到像素資料")
+            return
+        }
+        let buf = data.assumingMemoryBound(to: UInt8.self)
+        var sumBrightness = 0
+        var sumAlpha = 0
+        var sampleCount = 0
+        var maxBrightness = 0
+        let stepX = max(1, width / 40)
+        let stepY = max(1, height / 20)
+        var y = 0
+        while y < height {
+            var x = 0
+            let rowBase = y * bytesPerRow
+            while x < width {
+                let i = rowBase + x * 4
+                guard i + 3 < bytesPerRow * height else { break }
+                let b = Int(buf[i]); let g = Int(buf[i + 1]); let r = Int(buf[i + 2]); let a = Int(buf[i + 3])
+                let brightness = (r + g + b) / 3
+                sumBrightness += brightness
+                sumAlpha += a
+                maxBrightness = max(maxBrightness, brightness)
+                sampleCount += 1
+                x += stepX
+            }
+            y += stepY
+        }
+        guard sampleCount > 0 else { return }
+        let avgBrightness = sumBrightness / sampleCount
+        let avgAlpha = sumAlpha / sampleCount
+        logOnce("draw.sample.\(frameNumber)",
+                "第 \(frameNumber) 幀抽樣結果：平均亮度=\(avgBrightness)/255，最大亮度=\(maxBrightness)/255，平均 alpha=\(avgAlpha)/255（抽樣 \(sampleCount) 點）")
+        // key 帶了 frameNumber，每次都是新 key，所以不會被 logOnce 擋掉——真正的
+        // 節流是靠上面呼叫端的 `drawDebugSampleLogCount < 10` 跟「每 900 幀」控制，
+        // 最多只會記 10 筆，不會洗版。
     }
 
     /// duration 給實際的畫面間隔（不是 `.invalid`），讓系統知道這是持續在播放的
