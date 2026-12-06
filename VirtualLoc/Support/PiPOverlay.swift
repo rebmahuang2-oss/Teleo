@@ -237,6 +237,27 @@ final class PiPOverlay: NSObject, ObservableObject, AVPictureInPictureController
         renderFrame()
     }
 
+    /// 兩次嘗試「開始浮動」之間，至少要間隔這麼久。
+    ///
+    /// 抓到的真正 bug：`SimulationEngine.updatePiPOverlay()` 每個 tick（大約
+    /// 每秒一次）都會呼叫一次 `start()`，原本想法是「已經在顯示就不重做」靠
+    /// `pip.isPictureInPictureActive` 擋掉，重複呼叫沒副作用。但如果
+    /// `pip.startPictureInPicture()` 失敗了（例如系統當下拒絕），
+    /// `isPictureInPictureActive` 永遠不會變成 true，於是「已經在顯示」這個
+    /// guard 擋不住，下一個 tick 又會再呼叫一次 `startPictureInPicture()`，
+    /// 又失敗，再下一個 tick 又呼叫……變成每秒狂打 `startPictureInPicture()`
+    /// 的迴圈。而 iOS 在短時間內收到重複的 `startPictureInPicture()` 呼叫、
+    /// 尤其是前一次才剛失敗，會直接拒絕（這就是日誌裡連續一分多鐘「Failed to
+    /// start picture in picture」的來源），要等一段時間系統內部的狀態恢復
+    /// 才會再放行——這也可能是之前浮動視窗「看起來整塊黑」的部分原因：使用者
+    /// 看到的其實是這個失敗/重試迴圈中間，畫面根本來不及顯示任何內容就又被
+    /// 中斷的那個瞬間，不一定每次都是真的黑屏。
+    ///
+    /// 修法：加個簡單的冷卻時間，同一次失敗之後至少等 3 秒才讓下一個 tick
+    /// 真的去呼叫 `startPictureInPicture()`，不要每秒狂打。
+    private static let minRetryInterval: TimeInterval = 3
+    private var lastStartAttemptAt: Date?
+
     /// 開始浮動（通常在路線開始跑、或 App 要切到背景時呼叫）。
     func start() {
         guard enabled else { return }
@@ -246,6 +267,11 @@ final class PiPOverlay: NSObject, ObservableObject, AVPictureInPictureController
             return
         }
         guard !pip.isPictureInPictureActive else { return }
+        if let lastStartAttemptAt, Date().timeIntervalSince(lastStartAttemptAt) < PiPOverlay.minRetryInterval {
+            logRepeating("start.cooldown", "start() 被跳過：距離上次嘗試還不到 \(Int(PiPOverlay.minRetryInterval)) 秒的冷卻時間，避免每個 tick 狂打 startPictureInPicture()")
+            return
+        }
+        lastStartAttemptAt = Date()
         logOnce("start.possible", "start() 當下 pip.isPictureInPicturePossible = \(pip.isPictureInPicturePossible)")
         logOnce("start.ok", "start() 呼叫了 pip.startPictureInPicture()")
         startSilentAudio()
