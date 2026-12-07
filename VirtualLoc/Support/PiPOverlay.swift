@@ -416,6 +416,21 @@ final class PiPOverlay: NSObject, ObservableObject, AVPictureInPictureController
             kCVPixelBufferWidthKey: width,
             kCVPixelBufferHeightKey: height,
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_32BGRA,
+            // 真正找到的根本原因：這裡原本沒有這個 key。沒有它，
+            // CVPixelBufferPool 配出來的 buffer 不會是「IOSurface」後端的記憶體，
+            // 只是我們自己 App 行程裡的一塊普通記憶體。我們自己的行程讀寫完全
+            // 沒問題——這也是為什麼讀回像素算亮度那段診斷顯示內容是對的
+            // （平均 alpha=255、最大亮度=255，代表背景漸層+白色文字都真的畫上去
+            // 了）。但子母畫面的浮動視窗，在系統層級其實是由「另一個行程」
+            // （系統的視窗合成器）負責畫出來的，不是我們自己的 App 行程直接畫在
+            // 螢幕上。要讓另一個行程能存取同一塊畫面記憶體，這塊記憶體必須是
+            // IOSurface 後端的（這是 iOS 裡唯一能跨行程分享畫面內容的機制）。
+            // 沒有這個 key，`enqueue()` 呼叫本身不會報錯（我們自己的行程端完全
+            // 正常），但系統合成器那邊拿到的 buffer 其實存取不到真正的像素內容，
+            // 只能顯示空白／黑色——這才是浮動視窗「一直全黑、但畫面內容本身是對
+            // 的」的真正原因。加上這個 key（給空字典就等於「用預設方式配置一個
+            // IOSurface」）就能解決。
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
         ]
         var pool: CVPixelBufferPool?
         CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, pixelAttrs as CFDictionary, &pool)
