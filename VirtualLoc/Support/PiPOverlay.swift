@@ -5,6 +5,7 @@ import UIKit
 import Combine
 import CoreMedia
 import CoreVideo
+import QuartzCore
 
 extension Notification.Name {
     /// 浮動視窗上的暫停／繼續被按下
@@ -853,9 +854,13 @@ private enum PiPFrameStyle {
         NSAttributedString(string: overlay.title, attributes: attributes(font: titleFont, color: .white))
             .draw(with: CGRect(x: middleX, y: content.minY, width: middleWidth, height: 18),
                   options: [.usesLineFragmentOrigin], context: nil)
-        NSAttributedString(string: overlay.subtitle, attributes: attributes(font: subtitleFont, color: subtitleColor))
-            .draw(with: CGRect(x: middleX, y: content.minY + 20, width: middleWidth, height: 16),
-                  options: [.usesLineFragmentOrigin], context: nil)
+        // 字幕如果太長，原本是用 NSAttributedString 的自動截斷，後面看不到的字
+        // 直接被「...」吃掉；改成跑馬燈：量出文字實際寬度，比欄位寬的話就照
+        // 時間推算目前捲到哪裡，用 clip 把超出欄位的部分裁掉，讓文字慢慢往左捲，
+        // 捲完停頓一下再重頭開始，整段內容都看得到。
+        let subtitleRect = CGRect(x: middleX, y: content.minY + 20, width: middleWidth, height: 16)
+        let subtitleString = NSAttributedString(string: overlay.subtitle, attributes: attributes(font: subtitleFont, color: subtitleColor))
+        drawMarqueeIfNeeded(subtitleString, in: subtitleRect, context: context)
 
         if let progress = overlay.progress, middleWidth > 0 {
             let barRect = CGRect(x: middleX, y: content.minY + 42, width: middleWidth, height: 4)
@@ -871,5 +876,36 @@ private enum PiPFrameStyle {
         NSAttributedString(string: overlay.speedText, attributes: attributes(font: speedFont, color: accent))
             .draw(with: CGRect(x: content.maxX - rightColumnWidth, y: content.minY, width: rightColumnWidth, height: 26),
                   options: [.usesLineFragmentOrigin], context: nil)
+    }
+
+    /// 文字沒超過欄位寬度就照原本方式畫一次；超過的話改成跑馬燈：
+    /// 停頓一下 → 往左捲到底 → 跳回開頭再停頓，循環播放。
+    /// 用 `CACurrentMediaTime()`（跟畫面更新用的是同一種單調時鐘）直接算目前
+    /// 捲到哪個位置，不需要額外存狀態，每一幀自己重新算一次就好。
+    private static func drawMarqueeIfNeeded(_ text: NSAttributedString, in rect: CGRect, context: CGContext) {
+        let textWidth = text.size().width
+        guard textWidth > rect.width, rect.width > 0 else {
+            text.draw(with: rect, options: [.usesLineFragmentOrigin], context: nil)
+            return
+        }
+        let speed: CGFloat = 26          // 每秒捲動幾個點
+        let pause: TimeInterval = 1.2    // 開頭／結尾各停頓幾秒
+        let scrollDistance = textWidth - rect.width + 4
+        let scrollDuration = TimeInterval(scrollDistance / speed)
+        let cycle = pause * 2 + scrollDuration
+        let t = CACurrentMediaTime().truncatingRemainder(dividingBy: cycle)
+        let offset: CGFloat
+        if t < pause {
+            offset = 0
+        } else if t < pause + scrollDuration {
+            offset = CGFloat((t - pause) / scrollDuration) * scrollDistance
+        } else {
+            offset = scrollDistance
+        }
+        context.saveGState()
+        context.clip(to: rect)
+        text.draw(with: CGRect(x: rect.minX - offset, y: rect.minY, width: textWidth, height: rect.height),
+                  options: [.usesLineFragmentOrigin], context: nil)
+        context.restoreGState()
     }
 }
